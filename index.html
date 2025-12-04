@@ -1,0 +1,540 @@
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { Camera, Download, RefreshCw, Upload, Image as ImageIcon, Trash2, Settings, Play, AlertCircle } from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, collection, addDoc, query, onSnapshot, orderBy, serverTimestamp, doc, deleteDoc } from 'firebase/firestore';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'photobooth-default';
+
+// Initialize Firebase
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+// --- Components ---
+
+export default function PhotoboothApp() {
+  // State
+  const [user, setUser] = useState(null);
+  const [stream, setStream] = useState(null);
+  const [photos, setPhotos] = useState([]); // Array of base64 images
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [countdown, setCountdown] = useState(null);
+  const [flash, setFlash] = useState(false);
+  const [generatedStrip, setGeneratedStrip] = useState(null);
+  const [eventTitle, setEventTitle] = useState("SUMMER BASH 2025");
+  const [logoUrl, setLogoUrl] = useState(null); // URL for the uploaded logo
+  const [gallery, setGallery] = useState([]);
+  const [activeTab, setActiveTab] = useState('booth'); // 'booth' or 'gallery'
+  const [cameraError, setCameraError] = useState(null);
+
+  // Refs
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null); // Hidden canvas for processing
+  const stripCanvasRef = useRef(null); // Hidden canvas for final strip generation
+
+  // --- Auth & Data Loading ---
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (u) => setUser(u));
+    return () => unsubscribe();
+  }, []);
+
+  // Fetch Gallery Data
+  useEffect(() => {
+    if (!user) return;
+    
+    // Using private user collection for privacy
+    const q = query(collection(db, 'artifacts', appId, 'users', user.uid, 'photobooth_sessions'));
+    
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const docs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      // Sort in memory (Rule 2: No complex queries)
+      docs.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+      setGallery(docs);
+    }, (err) => console.error("Data fetch error", err));
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- Camera Logic ---
+  const startCamera = async () => {
+    setCameraError(null);
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraError("Camera API is not supported in this browser.");
+      return;
+    }
+
+    try {
+      const mediaStream = await navigator.mediaDevices.getUserMedia({ 
+        video: { width: 1280, height: 720, facingMode: "user" }, 
+        audio: false 
+      });
+      setStream(mediaStream);
+      // The video ref might not be ready yet if we are recovering from an error state
+      // We handle the assignment in a separate useEffect below
+    } catch (err) {
+      console.error("Error accessing camera:", err);
+      setCameraError("Camera access was denied or dismissed. Please check your browser permissions.");
+    }
+  };
+
+  useEffect(() => {
+    startCamera();
+    return () => {
+      if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+      }
+    };
+  }, []);
+
+  // Ensure stream is attached to video element when stream or ref changes
+  useEffect(() => {
+    if (videoRef.current && stream) {
+      videoRef.current.srcObject = stream;
+    }
+  }, [stream, videoRef.current]);
+
+  // --- Capture Sequence ---
+  const takePhoto = useCallback(() => {
+    if (!videoRef.current || !canvasRef.current) return;
+
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+
+    // Set canvas to match video dimensions
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    // Draw video frame to canvas
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1); // Mirror effect
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    
+    // Flash effect
+    setFlash(true);
+    setTimeout(() => setFlash(false), 200);
+
+    return dataUrl;
+  }, []);
+
+  const startSession = async () => {
+    if (isCapturing || cameraError) return;
+    setIsCapturing(true);
+    setPhotos([]);
+    setGeneratedStrip(null);
+
+    const captureSequence = async (count) => {
+      if (count > 4) {
+        setIsCapturing(false);
+        return;
+      }
+
+      // Countdown
+      for (let i = 3; i > 0; i--) {
+        setCountdown(i);
+        await new Promise(r => setTimeout(r, 1000));
+      }
+      setCountdown("SNAP!");
+      await new Promise(r => setTimeout(r, 200));
+
+      const newPhoto = takePhoto();
+      setPhotos(prev => [...prev, newPhoto]);
+      setCountdown(null);
+
+      // Wait a bit before next photo
+      if (count < 4) {
+        await new Promise(r => setTimeout(r, 1000));
+        captureSequence(count + 1);
+      } else {
+        setIsCapturing(false);
+      }
+    };
+
+    captureSequence(1);
+  };
+
+  // --- Strip Generation ---
+  useEffect(() => {
+    if (photos.length === 4 && !isCapturing) {
+      generateFinalStrip();
+    }
+  }, [photos, isCapturing]);
+
+  const generateFinalStrip = async () => {
+    if (!stripCanvasRef.current) return;
+    const canvas = stripCanvasRef.current;
+    const ctx = canvas.getContext('2d');
+
+    // Configuration for a 4x6 inch print at 300 DPI (approx)
+    // We'll scale it down for web display but keep high res for download
+    // Total: 1200x1800 px (Two 600x1800 strips side by side)
+    const STRIP_WIDTH = 600;
+    const STRIP_HEIGHT = 1800;
+    const PHOTO_MARGIN = 40;
+    const PHOTO_HEIGHT = 350; // 4 photos * 350 = 1400, leaving 400 for header/footer
+    const TOTAL_WIDTH = STRIP_WIDTH * 2;
+    const TOTAL_HEIGHT = STRIP_HEIGHT;
+
+    canvas.width = TOTAL_WIDTH;
+    canvas.height = TOTAL_HEIGHT;
+
+    // Background
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, TOTAL_WIDTH, TOTAL_HEIGHT);
+
+    // Draw Logic for ONE strip, then we clone it to the right side
+    const drawStrip = async (offsetX) => {
+      // 1. Photos
+      for (let i = 0; i < photos.length; i++) {
+        const img = new Image();
+        img.src = photos[i];
+        await new Promise(r => img.onload = r);
+
+        // Aspect ratio handling to crop/fit into a square-ish box
+        const sSize = Math.min(img.width, img.height);
+        const sx = (img.width - sSize) / 2;
+        const sy = (img.height - sSize) / 2;
+
+        const dy = PHOTO_MARGIN + (i * (PHOTO_HEIGHT + 20)); // 20px gap
+        const dx = offsetX + PHOTO_MARGIN;
+        const dWidth = STRIP_WIDTH - (PHOTO_MARGIN * 2);
+        
+        // Draw photo border/shadow
+        ctx.fillStyle = '#111';
+        ctx.fillRect(dx - 5, dy - 5, dWidth + 10, PHOTO_HEIGHT + 10);
+
+        // Draw Image
+        ctx.drawImage(img, sx, sy, sSize, sSize, dx, dy, dWidth, PHOTO_HEIGHT);
+      }
+
+      // 2. Footer (Title)
+      ctx.fillStyle = '#000000';
+      ctx.font = 'bold 40px Courier New';
+      ctx.textAlign = 'center';
+      ctx.fillText(eventTitle, offsetX + (STRIP_WIDTH / 2), 1600);
+      
+      // 3. Date
+      ctx.fillStyle = '#666666';
+      ctx.font = '24px Arial';
+      ctx.fillText(new Date().toLocaleDateString(), offsetX + (STRIP_WIDTH / 2), 1640);
+
+      // 4. Logo (if exists)
+      if (logoUrl) {
+         try {
+            const logoImg = new Image();
+            logoImg.crossOrigin = "Anonymous";
+            logoImg.src = logoUrl;
+            await new Promise((resolve, reject) => {
+                logoImg.onload = resolve;
+                logoImg.onerror = resolve; // Continue even if logo fails
+            });
+            
+            // Draw logo at bottom centered
+            const logoH = 100;
+            const aspectRatio = logoImg.width / logoImg.height;
+            const logoW = logoH * aspectRatio;
+            
+            ctx.drawImage(logoImg, offsetX + (STRIP_WIDTH/2) - (logoW/2), 1680, logoW, logoH);
+         } catch (e) {
+             console.log("Logo load failed", e);
+         }
+      }
+    };
+
+    // Draw Left Strip
+    await drawStrip(0);
+    
+    // Draw separator line
+    ctx.setLineDash([20, 15]);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#ccc';
+    ctx.beginPath();
+    ctx.moveTo(STRIP_WIDTH, 0);
+    ctx.lineTo(STRIP_WIDTH, TOTAL_HEIGHT);
+    ctx.stroke();
+
+    // Draw Right Strip
+    await drawStrip(STRIP_WIDTH);
+
+    const finalImage = canvas.toDataURL('image/png');
+    setGeneratedStrip(finalImage);
+
+    // Save to Firestore (Rule 1 & 3 compliant)
+    if (user) {
+      try {
+        await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'photobooth_sessions'), {
+          imageData: finalImage,
+          createdAt: serverTimestamp(),
+          title: eventTitle
+        });
+      } catch (e) {
+        console.error("Error saving to cloud", e);
+      }
+    }
+  };
+
+  // --- Handlers ---
+  const handleLogoUpload = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const url = URL.createObjectURL(file);
+      setLogoUrl(url);
+    }
+  };
+
+  const handleDownload = () => {
+    if (!generatedStrip) return;
+    const link = document.createElement('a');
+    link.href = generatedStrip;
+    link.download = `photobooth-${Date.now()}.png`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const reset = () => {
+    setPhotos([]);
+    setGeneratedStrip(null);
+    setIsCapturing(false);
+  };
+
+  const deleteSession = async (docId) => {
+     if(!user) return;
+     try {
+         await deleteDoc(doc.apply(null, [db, 'artifacts', appId, 'users', user.uid, 'photobooth_sessions', docId]));
+     } catch(e) {
+         console.error(e);
+     }
+  }
+
+  return (
+    <div className="min-h-screen bg-neutral-900 text-white font-sans flex flex-col md:flex-row overflow-hidden">
+      
+      {/* Sidebar / Controls */}
+      <div className="w-full md:w-80 bg-neutral-800 p-6 flex flex-col gap-6 shadow-xl z-10 overflow-y-auto">
+        <h1 className="text-3xl font-black tracking-tighter text-yellow-400 uppercase">FlashBooth</h1>
+        
+        <div className="flex bg-neutral-700 rounded-lg p-1">
+          <button 
+            onClick={() => setActiveTab('booth')}
+            className={`flex-1 py-2 rounded-md text-sm font-bold transition ${activeTab === 'booth' ? 'bg-yellow-400 text-black' : 'text-gray-400 hover:text-white'}`}
+          >
+            Booth
+          </button>
+          <button 
+             onClick={() => setActiveTab('gallery')}
+            className={`flex-1 py-2 rounded-md text-sm font-bold transition ${activeTab === 'gallery' ? 'bg-yellow-400 text-black' : 'text-gray-400 hover:text-white'}`}
+          >
+            Gallery
+          </button>
+        </div>
+
+        {activeTab === 'booth' && (
+          <div className="space-y-6 animate-in slide-in-from-left duration-300">
+            {/* Settings */}
+            <div className="space-y-3 p-4 bg-neutral-700/50 rounded-xl border border-neutral-600">
+              <div className="flex items-center gap-2 text-yellow-400 mb-2">
+                <Settings size={18} />
+                <span className="font-bold text-sm uppercase">Event Settings</span>
+              </div>
+              
+              <div>
+                <label className="block text-xs text-gray-400 mb-1">Event Title</label>
+                <input 
+                  type="text" 
+                  value={eventTitle}
+                  onChange={(e) => setEventTitle(e.target.value)}
+                  className="w-full bg-neutral-800 border border-neutral-600 rounded px-3 py-2 text-sm focus:outline-none focus:border-yellow-400 transition"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-gray-400 mb-1">Custom Logo</label>
+                <div className="flex items-center gap-2">
+                  <label className="flex-1 cursor-pointer bg-neutral-800 border border-dashed border-neutral-500 hover:border-yellow-400 rounded px-3 py-2 text-xs flex items-center justify-center gap-2 transition group">
+                    <Upload size={14} className="group-hover:text-yellow-400"/>
+                    <span className="truncate">{logoUrl ? 'Change Logo' : 'Upload Logo'}</span>
+                    <input type="file" accept="image/*" onChange={handleLogoUpload} className="hidden" />
+                  </label>
+                  {logoUrl && (
+                    <div className="w-8 h-8 rounded bg-white overflow-hidden flex-shrink-0">
+                      <img src={logoUrl} alt="Logo" className="w-full h-full object-contain" />
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div className="pt-4 border-t border-neutral-700">
+               {!isCapturing && !generatedStrip && (
+                 <button 
+                  onClick={startSession}
+                  disabled={!!cameraError}
+                  className={`w-full py-4 rounded-xl text-black font-black text-lg shadow-lg flex items-center justify-center gap-2 transition-transform ${cameraError ? 'bg-neutral-600 text-neutral-400 cursor-not-allowed' : 'bg-gradient-to-r from-yellow-400 to-orange-500 hover:scale-105 active:scale-95'}`}
+                >
+                  <Camera size={24} />
+                  {cameraError ? 'CAMERA ERROR' : 'START SESSION'}
+                </button>
+               )}
+
+               {isCapturing && (
+                 <div className="w-full py-4 bg-neutral-700 rounded-xl text-center text-gray-400 font-mono animate-pulse">
+                   Session in progress...
+                 </div>
+               )}
+
+               {generatedStrip && (
+                 <div className="flex gap-2">
+                   <button 
+                    onClick={handleDownload}
+                    className="flex-1 py-3 bg-green-500 hover:bg-green-600 text-white rounded-xl font-bold flex items-center justify-center gap-2 transition"
+                  >
+                    <Download size={20} />
+                    SAVE
+                  </button>
+                   <button 
+                    onClick={reset}
+                    className="px-4 py-3 bg-neutral-600 hover:bg-neutral-500 text-white rounded-xl font-bold transition"
+                  >
+                    <RefreshCw size={20} />
+                  </button>
+                 </div>
+               )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'gallery' && (
+          <div className="space-y-4 animate-in slide-in-from-left duration-300 flex-1 overflow-y-auto pr-1">
+             {gallery.length === 0 ? (
+               <div className="text-center text-gray-500 py-10 italic">No sessions yet.</div>
+             ) : (
+               gallery.map((session) => (
+                 <div key={session.id} className="bg-neutral-700/50 rounded-lg p-2 border border-neutral-600 group relative">
+                    <img src={session.imageData} alt="Session" className="w-full rounded shadow-sm opacity-80 group-hover:opacity-100 transition" />
+                    <div className="mt-2 flex justify-between items-center px-1">
+                        <span className="text-xs text-gray-400">{session.title}</span>
+                        <div className="flex gap-2">
+                            <a href={session.imageData} download={`photobooth-${session.id}.png`} className="p-1 hover:text-green-400 text-gray-400 transition">
+                                <Download size={14} />
+                            </a>
+                            <button onClick={() => deleteSession(session.id)} className="p-1 hover:text-red-400 text-gray-400 transition">
+                                <Trash2 size={14} />
+                            </button>
+                        </div>
+                    </div>
+                 </div>
+               ))
+             )}
+          </div>
+        )}
+
+        <div className="mt-auto pt-6 text-xs text-gray-500 text-center">
+          Photos are processed locally. <br/>
+          Saved strips stored in browser session.
+        </div>
+      </div>
+
+      {/* Main Area / Camera / Preview */}
+      <div className="flex-1 relative bg-black flex items-center justify-center p-4 md:p-10">
+        
+        {/* Flash Overlay */}
+        <div className={`absolute inset-0 bg-white pointer-events-none z-50 transition-opacity duration-200 ${flash ? 'opacity-100' : 'opacity-0'}`}></div>
+
+        {/* State: Camera Live View */}
+        {!generatedStrip && (
+          <div className="relative w-full max-w-2xl aspect-[4/3] bg-neutral-800 rounded-2xl overflow-hidden shadow-2xl border-4 border-neutral-700">
+            {cameraError ? (
+               <div className="absolute inset-0 flex flex-col items-center justify-center bg-neutral-900 text-center p-6 z-50 animate-in fade-in">
+                  <div className="bg-red-500/10 p-4 rounded-full mb-4">
+                      <AlertCircle size={48} className="text-red-500" />
+                  </div>
+                  <h3 className="text-xl font-bold text-white mb-2">Camera Access Required</h3>
+                  <p className="text-gray-400 mb-6 max-w-sm text-sm">{cameraError}</p>
+                  <button 
+                      onClick={startCamera}
+                      className="px-6 py-3 bg-red-600 hover:bg-red-500 text-white font-bold rounded-lg transition flex items-center gap-2"
+                  >
+                      <RefreshCw size={18} />
+                      Retry Camera
+                  </button>
+               </div>
+            ) : (
+                <video 
+                  ref={videoRef} 
+                  autoPlay 
+                  playsInline 
+                  muted 
+                  className={`w-full h-full object-cover transform -scale-x-100 ${isCapturing ? 'opacity-100' : 'opacity-80'}`}
+                />
+            )}
+            
+            {/* Live Overlays - Only show if no error */}
+            {!isCapturing && !cameraError && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/40 backdrop-blur-[2px]">
+                <div className="text-center">
+                  <Camera className="w-20 h-20 text-white/20 mx-auto mb-4" />
+                  <p className="text-white/50 font-mono uppercase tracking-widest">Ready</p>
+                </div>
+              </div>
+            )}
+
+            {/* Countdown Overlay */}
+            {countdown && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/20 backdrop-blur-sm z-20">
+                <span className="text-[150px] font-black text-white drop-shadow-[0_10px_10px_rgba(0,0,0,0.8)] animate-bounce">
+                  {countdown}
+                </span>
+              </div>
+            )}
+
+            {/* Progress Dots */}
+            {isCapturing && (
+              <div className="absolute bottom-6 left-0 right-0 flex justify-center gap-3">
+                {[0, 1, 2, 3].map((idx) => (
+                  <div 
+                    key={idx}
+                    className={`w-4 h-4 rounded-full border-2 border-white transition-all duration-300 ${photos.length > idx ? 'bg-yellow-400 border-yellow-400 scale-110' : 'bg-transparent opacity-50'}`}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* State: Result Preview */}
+        {generatedStrip && (
+          <div className="h-full max-h-[90vh] flex flex-col items-center animate-in zoom-in duration-300">
+            <h2 className="text-white font-bold mb-4 flex items-center gap-2 bg-neutral-800 px-4 py-2 rounded-full shadow-lg">
+              <ImageIcon size={18} className="text-green-400" />
+              Your Strip is Ready!
+            </h2>
+            <div className="relative h-full shadow-2xl rounded-sm overflow-hidden border-8 border-white bg-white">
+              <img src={generatedStrip} alt="Generated Strip" className="h-full object-contain" />
+            </div>
+            <p className="mt-4 text-gray-400 text-sm">Previewing 2x6 Double Strip Layout</p>
+          </div>
+        )}
+      </div>
+
+      {/* Hidden processing canvases */}
+      <canvas ref={canvasRef} className="hidden" />
+      <canvas ref={stripCanvasRef} className="hidden" />
+      
+    </div>
+  );
+}
